@@ -85,7 +85,6 @@ void parse_conf(const char *path) {
     g_config.tls_enabled = 0;
     g_config.frontend_rdma = 0;
     g_config.backend_rdma = 0;
-    g_config.backend_rdma_port_offset = 0;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
     g_config.cluster_refresh_interval_ms = DEFAULT_CLUSTER_REFRESH_INTERVAL_MS; /* 0 = periodic refresh disabled */
@@ -128,16 +127,7 @@ void parse_conf(const char *path) {
             g_config.frontend_rdma = parse_transport(path, lineno, key, val);
         else if (!strcmp(key, "backend-transport"))
             g_config.backend_rdma = parse_transport(path, lineno, key, val);
-        else if (!strcmp(key, "backend-rdma-port-offset")) {
-            char *end;
-            long offset = strtol(val, &end, 10);
-            if (*end || offset < -65534 || offset > 65534) {
-                LOG_CRITICAL(LC_CONFIG, "%s:%d: backend-rdma-port-offset must be between -65534 and 65534", path,
-                             lineno);
-                exit(1);
-            }
-            g_config.backend_rdma_port_offset = (int)offset;
-        } else if (!strcmp(key, "worker-thread-no"))
+        else if (!strcmp(key, "worker-thread-no"))
             g_config.worker_thread_no = atoi(val);
         else if (!strcmp(key, "db"))
             g_config.db = atoi(val);
@@ -248,15 +238,6 @@ void parse_conf(const char *path) {
 #endif
     if (g_config.frontend_rdma && g_config.tls_enabled) {
         LOG_CRITICAL(LC_CONFIG, "%s: TLS is not supported on RDMA client connections", path);
-        exit(1);
-    }
-    if (g_config.backend_rdma_port_offset && !g_config.backend_rdma) {
-        LOG_CRITICAL(LC_CONFIG, "%s: backend-rdma-port-offset requires backend-transport rdma", path);
-        exit(1);
-    }
-    if (g_config.backend_rdma && (g_config.server_port + g_config.backend_rdma_port_offset < 1 ||
-                                  g_config.server_port + g_config.backend_rdma_port_offset > 65535)) {
-        LOG_CRITICAL(LC_CONFIG, "%s: mapped backend RDMA seed port is outside 1..65535", path);
         exit(1);
     }
     if (g_config.worker_thread_no < 1 || g_config.worker_thread_no > MAX_WORKERS) {
@@ -385,17 +366,12 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     return fd;
 }
 
-int backend_connect_timeout(const char *host, int advertised_port, int timeout_ms) {
-    if (!g_config.backend_rdma) return tcp_connect_timeout(host, advertised_port, timeout_ms);
-    if (advertised_port < 1 || advertised_port > 65535) {
+int backend_connect_timeout(const char *host, int port, int timeout_ms) {
+    if (!*host || port < 1 || port > 65535) {
         errno = EINVAL;
         return -1;
     }
-    int port = advertised_port + g_config.backend_rdma_port_offset;
-    if (port < 1 || port > 65535) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (!g_config.backend_rdma) return tcp_connect_timeout(host, port, timeout_ms);
     int fd = rdma_connect_fd(host, port, timeout_ms);
     if (fd < 0) {
         int saved_errno = errno;

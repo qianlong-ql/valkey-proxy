@@ -310,6 +310,7 @@ struct ClientConn {
     int node_idx;
     int total_cmd_len;
     long long cmd_remaining;
+    int moved_slot, moved_retried;
     PoolConn *pending_conn;
     ConnPool *waiting_pool;
     uint64_t wait_since_us; /* mono_us() when last parked in a wait_queue */
@@ -448,13 +449,21 @@ struct FanoutCtx {
 /* ── cluster / config ───────────────────────────────────────────────── */
 typedef struct {
     char node_id[64], ip[64];
-    int port;
+    char hostname[254];
+    int port; /* TCP/TLS cluster address, also used for MOVED lookup. */
+    char rdma_ip[INET6_ADDRSTRLEN];
+    int rdma_port; /* 0 if no valid RDMA endpoint/port pair was announced. */
     char flags[128];
     int is_master;
 } ClusterNode;
 
-/* A replica from CLUSTER NODES. Only CONFIG GET/SET use replicas (see
- * handle_config_cmd() in fanout.c); nothing is routed to them. */
+typedef struct {
+    const char *host;
+    int port;
+} BackendEndpoint;
+
+/* A replica from CLUSTER NODES. Used for refresh recovery and CONFIG GET/SET
+ * (see handle_config_cmd() in fanout.c), not slot routing. */
 typedef struct {
     ClusterNode node; /* is_master 0 */
     char master_id[64];
@@ -565,12 +574,11 @@ typedef struct {
 } Worker;
 
 typedef struct {
-    char server_ip[254]; /* IPv4 address or DNS hostname (up to 253 characters). */
-    int server_port;
+    char server_ip[254]; /* Seed address or DNS hostname (up to 253 characters). */
+    int server_port; /* Port on the selected backend transport. */
     char bind_ip[64];
     int proxy_port;
     int frontend_rdma, backend_rdma;
-    int backend_rdma_port_offset; /* Added to every advertised TCP port, including the seed. */
     int worker_thread_no, db;
     char unix_socket_path[256];
     int tls_enabled;
@@ -686,7 +694,12 @@ static inline void fd_unwatch(Worker *w, int fd, int events) {
 void parse_conf(const char *path);
 void set_nonblocking(int fd);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
-int backend_connect_timeout(const char *host, int advertised_port, int timeout_ms);
+/* host/port are already the endpoint on the configured backend transport. */
+int backend_connect_timeout(const char *host, int port, int timeout_ms);
+static inline BackendEndpoint cluster_node_endpoint(const ClusterNode *node) {
+    if (g_config.backend_rdma) return (BackendEndpoint){node->rdma_ip, node->rdma_port};
+    return (BackendEndpoint){node->ip, node->port};
+}
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
 #ifdef USE_TLS
@@ -702,6 +715,7 @@ static inline uint64_t mono_us(void) {
 
 /* ── cluster ────────────────────────────────────────────────────────── */
 void fetch_cluster_nodes(void);
+int cluster_moved_target(Worker *w, const char *reply, int len, int source, int slot);
 int key_slot(const char *key, int klen);
 /* Starts the periodic topology refresh thread, once, if
  * cluster-refresh-interval-ms is positive. Safe to call again later (PROXY
@@ -784,6 +798,8 @@ struct Req {
     int done;
     char *reply;
     int reply_len;
+    char *redirect_cmd;
+    int redirect_len, redirect_slot;
     FanoutCtx *fanout; /* set while a fan-out request's subs are out */
     /* Reply shaping, captured when the command was sent rather than read
      * from the client later, since more commands may have run since. */

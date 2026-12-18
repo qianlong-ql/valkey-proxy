@@ -138,7 +138,8 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
     for (int i = 0; i < count; i++) {
         if (!has_slots[i]) continue;
         asked++;
-        int fd = backend_connect_timeout(nodes[i].ip, nodes[i].port, ms);
+        BackendEndpoint endpoint = cluster_node_endpoint(&nodes[i]);
+        int fd = backend_connect_timeout(endpoint.host, endpoint.port, ms);
         if (fd < 0) continue;
         set_recv_timeout(fd, ms);
         if (transport_write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
@@ -189,112 +190,108 @@ static int has_flag(const char *flags, const char *want) {
 }
 
 /* ── CLUSTER NODES ──────────────────────────────────────────────────── */
-/* Parses into caller-owned buffers instead of the global topology, so both
- * the one-shot startup discovery and the periodic background refresh can
- * share this without either one touching live global state mid-parse.
- * out_slot must already be initialized (typically all -1) by the caller. */
-static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, int *out_count, int *out_slot,
-                                     ReplicaNode *out_reps, int *out_rcount, int verbose) {
-    *out_rcount = 0;
-    char buf[65536];
-    size_t dlen = strlen(data);
-    /* Logged when it starts happening, not on every refresh cycle. Only one
-     * thread parses at a time (startup, then the refresh thread). */
-    static int was_truncated;
-    if (dlen >= sizeof(buf) && !was_truncated)
-        LOG_WARN(LC_CLUSTER,
-                 "CLUSTER NODES reply is %zu bytes, only the first %zu are parsed; nodes past that are missed", dlen,
-                 sizeof(buf) - 1);
-    was_truncated = dlen >= sizeof(buf);
-    snprintf(buf, sizeof(buf), "%s", data);
-    char *p = buf;
-    while (*p && *out_count < MAX_NODES) {
-        char *eol = strchr(p, '\n');
-        char saved = 0;
-        if (eol) {
-            saved = *eol;
-            *eol = '\0';
+/* Returns -1 for a non-decimal or out-of-range port. */
+static int parse_node_port(const char *s) {
+    int port = 0;
+    if (!*s) return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return -1;
+        port = port * 10 + (*s - '0');
+        if (port > 65535) return -1;
+    }
+    return port;
+}
+
+/* addr is writable: ip:port@bus[,hostname[,key=value...]]. Keep the
+ * legacy address for MOVED and accept RDMA only as a complete explicit pair. */
+static int parse_node_address(char *addr, ClusterNode *node) {
+    char *hostname = strchr(addr, ',');
+    char *aux = NULL;
+    if (hostname) {
+        *hostname++ = '\0';
+        aux = strchr(hostname, ',');
+        size_t length = aux ? (size_t)(aux - hostname) : strlen(hostname);
+        if (length < sizeof(node->hostname)) memcpy(node->hostname, hostname, length);
+    }
+    char *bus = strchr(addr, '@');
+    if (bus) *bus = '\0';
+    char *colon = strrchr(addr, ':');
+    if (!colon) return -1;
+    *colon++ = '\0';
+    int port = parse_node_port(colon);
+    if (port < 0 || !*addr || strlen(addr) >= sizeof(node->ip) || (!g_config.backend_rdma && !port)) return -1;
+    strcpy(node->ip, addr);
+    node->port = port;
+
+    const char *rdma_ip = NULL, *rdma_port = NULL;
+    while (aux) {
+        char *field = aux + 1;
+        aux = strchr(field, ',');
+        if (aux) *aux = '\0';
+        if (!strncmp(field, "rdma-endpoint=", sizeof("rdma-endpoint=") - 1)) {
+            if (rdma_ip) return 0; /* Ambiguous announcement. */
+            rdma_ip = field + sizeof("rdma-endpoint=") - 1;
+        } else if (!strncmp(field, "rdma-port=", sizeof("rdma-port=") - 1)) {
+            if (rdma_port) return 0;
+            rdma_port = field + sizeof("rdma-port=") - 1;
         }
+    }
+    if (!rdma_ip || !rdma_port) return 0;
+    port = parse_node_port(rdma_port);
+    if (port <= 0 || strlen(rdma_ip) >= sizeof(node->rdma_ip)) return 0;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, rdma_ip, &v4) == 1 && v4.s_addr != INADDR_ANY)
+        inet_ntop(AF_INET, &v4, node->rdma_ip, sizeof(node->rdma_ip));
+    else if (inet_pton(AF_INET6, rdma_ip, &v6) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&v6))
+        inet_ntop(AF_INET6, &v6, node->rdma_ip, sizeof(node->rdma_ip));
+    if (node->rdma_ip[0]) node->rdma_port = port;
+    return 0;
+}
+
+/* Parse the complete bulk body in place. The address token is not copied
+ * into a fixed-size buffer: a hostname plus RDMA metadata can exceed 127 bytes.
+ * out_slot must already be initialized (typically all -1) by the caller. */
+static void parse_cluster_nodes_into(char *data, ClusterNode *out_nodes, int *out_count, int *out_slot,
+                                     ReplicaNode *out_reps, int *out_rcount, int verbose) {
+    *out_count = *out_rcount = 0;
+    char *next = data;
+    while (next && *next) {
+        char *p = next;
+        next = strchr(p, '\n');
+        if (next) *next++ = '\0';
         char *cr = strchr(p, '\r');
         if (cr) *cr = '\0';
-        if (*p == '\0') {
-            p = eol ? eol + 1 : p + strlen(p);
-            continue;
-        }
 
-        char id[64], addr[128], flags[128], master[64], ping[32], pong[32], epoch[32], st[32];
-        int nc = 0;
-        if (sscanf(p, "%63s %127s %127s %63s %31s %31s %31s %31s%n", id, addr, flags, master, ping, pong, epoch, st,
-                   &nc) < 8) {
-            if (eol) *eol = saved;
-            p = eol ? eol + 1 : p + strlen(p);
+        char id[64], flags[128], master[64], ping[32], pong[32], epoch[32], st[32];
+        int addr_start, addr_end, nc;
+        if (sscanf(p, "%63s %n%*s%n %127s %63s %31s %31s %31s %31s%n", id, &addr_start, &addr_end, flags, master,
+                   ping, pong, epoch, st, &nc) < 7)
             continue;
-        }
-        /* Only masters take live traffic; replicas are never routed to
-         * (the slot map only ever points at a master index), so skip them
-         * here rather than pooling/connecting to them for nothing. A
-         * master with confirmed FAIL has no reachable data either, so
-         * skip it too -- its slots are left unmapped (-1) and any command
-         * that hashes there gets the existing "slot not mapped" error
-         * instead of a connection to a dead node. PFAIL ("fail?", not yet
-         * confirmed by cluster consensus) is kept -- the node may still be
-         * reachable. */
-        int is_master = (strstr(flags, "master") != NULL);
-        int is_failed = has_flag(flags, "fail");
-        /* A reachable replica is kept apart, for CONFIG GET/SET only (see
-         * handle_config_cmd() in fanout.c). */
+        /* Confirmed FAIL is not routable; PFAIL (fail?) may still be reachable. */
+        if (has_flag(flags, "fail") || has_flag(flags, "noaddr") || has_flag(flags, "handshake")) continue;
+        int is_master = has_flag(flags, "master");
         int is_replica = has_flag(flags, "slave") || has_flag(flags, "replica");
-        if (is_replica && !is_failed && !has_flag(flags, "noaddr") && !has_flag(flags, "handshake") &&
-            *out_rcount < MAX_REPLICAS) {
-            char raddr[128];
-            snprintf(raddr, sizeof(raddr), "%s", addr);
-            char *rat = strchr(raddr, '@');
-            if (rat) *rat = '\0';
-            char *rcolon = strrchr(raddr, ':');
-            if (rcolon) {
-                *rcolon = '\0';
-                int rport = atoi(rcolon + 1);
-                if (raddr[0] && rport > 0) {
-                    ReplicaNode *r = &out_reps[(*out_rcount)++];
-                    snprintf(r->node.node_id, sizeof(r->node.node_id), "%.63s", id);
-                    snprintf(r->node.ip, sizeof(r->node.ip), "%.63s", raddr);
-                    snprintf(r->node.flags, sizeof(r->node.flags), "%.127s", flags);
-                    r->node.is_master = 0;
-                    r->node.port = rport;
-                    snprintf(r->master_id, sizeof(r->master_id), "%.63s", master);
-                }
+        if (!is_master && !is_replica) continue;
+        p[addr_end] = '\0';
+        ClusterNode node = {0};
+        if (parse_node_address(p + addr_start, &node) < 0) continue;
+        snprintf(node.node_id, sizeof(node.node_id), "%s", id);
+        snprintf(node.flags, sizeof(node.flags), "%s", flags);
+        node.is_master = is_master;
+        if (verbose && g_config.backend_rdma && !node.rdma_port)
+            LOG_WARN(LC_CLUSTER, "node %.40s %s:%d has no valid RDMA endpoint announcement", id, node.ip, node.port);
+        if (is_replica) {
+            if (*out_rcount < MAX_REPLICAS && (!g_config.backend_rdma || node.rdma_port)) {
+                ReplicaNode *r = &out_reps[(*out_rcount)++];
+                r->node = node;
+                snprintf(r->master_id, sizeof(r->master_id), "%s", master);
             }
-        }
-        if (!is_master || is_failed) {
-            if (verbose) LOG_DEBUG(LC_CLUSTER, "skipping node %s %s (flags=%s)", id, addr, flags);
-            if (eol) *eol = saved;
-            p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
-
-        char *at = strchr(addr, '@');
-        if (at) *at = '\0';
-        char *colon = strrchr(addr, ':');
-        if (!colon) {
-            if (eol) *eol = saved;
-            p = eol ? eol + 1 : p + strlen(p);
-            continue;
-        }
-        *colon = '\0';
-        int nport = atoi(colon + 1);
-        if (!addr[0] || nport == 0) {
-            if (eol) *eol = saved;
-            p = eol ? eol + 1 : p + strlen(p);
-            continue;
-        }
-
-        int ni = *out_count;
-        ClusterNode *nd = &out_nodes[(*out_count)++];
-        snprintf(nd->node_id, sizeof(nd->node_id), "%.63s", id);
-        snprintf(nd->ip, sizeof(nd->ip), "%.63s", addr);
-        nd->port = nport;
-        snprintf(nd->flags, sizeof(nd->flags), "%.127s", flags);
-        nd->is_master = 1;
+        if (*out_count == MAX_NODES) continue;
+        int ni = (*out_count)++;
+        out_nodes[ni] = node;
 
         /* parse slot ranges */
         const char *tp = p + nc;
@@ -316,8 +313,6 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
                 if (s >= 0 && s < CLUSTER_SLOTS) out_slot[s] = ni;
             }
         }
-        if (eol) *eol = saved;
-        p = eol ? eol + 1 : p + strlen(p);
     }
 }
 
@@ -352,12 +347,7 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
         free(resp);
         return -1;
     }
-    char *body = resp;
-    if (resp[0] == '$') {
-        char *eol = memchr(resp, '\n', len);
-        if (eol) body = eol + 1;
-    }
-    *out_count = 0;
+    char *body = strchr(resp, '\n') + 1; /* bulk_complete() verified the header */
     for (int i = 0; i < CLUSTER_SLOTS; i++) out_slot[i] = -1;
     /* Quiet by design: this runs every refresh cycle forever, and most
      * cycles see the same handful of replicas/failed masters skipped again
@@ -423,15 +413,28 @@ void fetch_cluster_nodes(void) {
     free(resp);
     memset(g_node_gen, 0, sizeof(g_node_gen));
     memset(g_node_has_slots, 0, sizeof(g_node_has_slots));
-    for (int s = 0; s < CLUSTER_SLOTS; s++)
-        if (g_slot_map[s] >= 0) g_node_has_slots[g_slot_map[s]] = 1;
+    int mapped = 0;
+    for (int s = 0; s < CLUSTER_SLOTS; s++) {
+        int i = g_slot_map[s];
+        if (i < 0) continue;
+        if (g_config.backend_rdma && !g_nodes[i].rdma_port) {
+            g_slot_map[s] = -1;
+            continue;
+        }
+        g_node_has_slots[i] = mapped = 1;
+    }
+    if (g_config.backend_rdma && !mapped) {
+        LOG_CRITICAL(LC_CLUSTER, "CLUSTER NODES from the RDMA seed lists no slot-owning primary with a valid "
+                                 "rdma-endpoint and rdma-port announcement");
+        exit(1);
+    }
     atomic_store_explicit(&g_topology_version, 1, memory_order_release);
 
     LOG_INFO(LC_CLUSTER, "discovered %d cluster node(s)", g_node_count);
     for (int i = 0; i < g_node_count; i++)
         LOG_INFO(LC_CLUSTER, "node [%d] %s:%d flags=%s %s", i, g_nodes[i].ip, g_nodes[i].port, g_nodes[i].flags,
                  g_nodes[i].is_master ? "(master)" : "(replica)");
-    LOG_INFO(LC_CLUSTER, "discovered %d replica(s) (used by CONFIG GET/SET only)", g_replica_count);
+    LOG_INFO(LC_CLUSTER, "discovered %d replica(s) (refresh fallback and CONFIG GET/SET)", g_replica_count);
     for (int i = 0; i < g_replica_count; i++)
         LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d replica of %.12s", i, g_replicas[i].node.ip, g_replicas[i].node.port,
                  g_replicas[i].master_id);
@@ -493,11 +496,17 @@ void wake_all_workers(void) {
  *   - slots claimed by a node_id never seen before  -> brand new index
  *     (scenario 1)
  */
+static int node_address_changed(const ClusterNode *old, const ClusterNode *new) {
+    return old->port != new->port || strcmp(old->ip, new->ip) ||
+           (g_config.backend_rdma && (old->rdma_port != new->rdma_port || strcmp(old->rdma_ip, new->rdma_ip) ||
+                                     strcmp(old->hostname, new->hostname)));
+}
+
 /* Reconciles freshly discovered replicas (dr/drcount) against the published
  * ones into reps/rgen/ralive/rcount: a node_id keeps its index; an address
- * change, or coming back, bumps gen; one no longer listed (failed or
- * removed) goes alive=0 with a gen bump; a new one is appended. Indices are
- * never reused, like the masters'. Returns 1 if anything changed. */
+ * change, or coming back, bumps gen; one no longer listed goes alive=0 with
+ * a gen bump; a new one is appended. Indices are never reused. Returns 1
+ * if anything changed. */
 static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *reps, int *rgen, int *ralive,
                               int *rcount) {
     pthread_rwlock_rdlock(&g_topology_lock);
@@ -527,7 +536,7 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
             ralive[idx] = 1;
             changed = 1;
             LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- NEW", idx, dr[j].node.ip, dr[j].node.port);
-        } else if (!ralive[idx] || strcmp(reps[idx].node.ip, dr[j].node.ip) || reps[idx].node.port != dr[j].node.port) {
+        } else if (!ralive[idx] || node_address_changed(&reps[idx].node, &dr[j].node)) {
             LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- %s", idx, dr[j].node.ip, dr[j].node.port,
                      ralive[idx] ? "ADDRESS CHANGED" : "BACK");
             reps[idx] = dr[j];
@@ -607,8 +616,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
         }
         if (idx >= 0) {
             matched_old[idx] = 1;
-            int addr_changed = strcmp(nodes[idx].node_id, dn[j].node_id) != 0 || strcmp(nodes[idx].ip, dn[j].ip) != 0 ||
-                               nodes[idx].port != dn[j].port;
+            int addr_changed = strcmp(nodes[idx].node_id, dn[j].node_id) || node_address_changed(&nodes[idx], &dn[j]);
             nodes[idx] = dn[j];
             nodes[idx].is_master = 1;
             if (addr_changed) {
@@ -655,14 +663,13 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     int has_slots[MAX_NODES] = {0};
     for (int s = 0; s < CLUSTER_SLOTS; s++) {
         int j = dslot[s];
-        slot[s] = (j >= 0 && disc_to_idx[j] >= 0) ? disc_to_idx[j] : -1;
-        /* Remember the last real owner even once slot[s] goes unmapped, so
-         * a promoted replica discovered many cycles later can still be
-         * recognized as taking over this index (see owner_idx above). */
-        if (slot[s] >= 0) {
-            owner_idx[s] = slot[s];
-            has_slots[slot[s]] = 1;
-        }
+        int idx = j >= 0 ? disc_to_idx[j] : -1;
+        /* Remember the logical owner for failover even if we cannot route
+         * to it over the selected transport. */
+        if (idx >= 0) owner_idx[s] = idx;
+        if (idx >= 0 && g_config.backend_rdma && !nodes[idx].rdma_port) idx = -1;
+        slot[s] = idx;
+        if (idx >= 0) has_slots[idx] = 1;
     }
 
     int changed = (count != old_count);
@@ -720,11 +727,25 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     probe_backend_versions(nodes, count, has_slots);
 }
 
+typedef struct {
+    char host[sizeof(g_config.server_ip)];
+    int port;
+} RefreshSource;
+
+static void add_refresh_source(RefreshSource *sources, int *count, BackendEndpoint endpoint) {
+    if (!endpoint.port || !*endpoint.host) return;
+    for (int i = 0; i < *count; i++)
+        if (sources[i].port == endpoint.port && !strcmp(sources[i].host, endpoint.host)) return;
+    RefreshSource *source = &sources[(*count)++];
+    snprintf(source->host, sizeof(source->host), "%s", endpoint.host);
+    source->port = endpoint.port;
+}
+
 static void *topology_refresh_loop(void *arg) {
     (void)arg;
-    char last_ip[sizeof(g_config.server_ip)];
-    snprintf(last_ip, sizeof(last_ip), "%s", g_config.server_ip);
-    int last_port = g_config.server_port;
+    BackendEndpoint seed = {g_config.server_ip, g_config.server_port};
+    RefreshSource last = {.port = seed.port};
+    snprintf(last.host, sizeof(last.host), "%s", seed.host);
     /* Failed cycles in a row: a run of them is logged once when it starts
      * and once when it ends, not every interval. */
     int fail_streak = 0;
@@ -742,46 +763,44 @@ static void *topology_refresh_loop(void *arg) {
 
         ClusterNode dn[MAX_NODES];
         static ReplicaNode dr[MAX_REPLICAS];
-        int dcount = 0, dslot[CLUSTER_SLOTS], drcount = 0;
-        int ok = fetch_cluster_nodes_from(last_ip, last_port, dn, &dcount, dslot, dr, &drcount);
-        if (ok < 0) {
-            /* Last source unreachable: fall back to any node we already know about,
-             * so a permanently-down seed doesn't stall refresh forever. */
-            ClusterNode fallback[MAX_NODES];
-            int fcount;
+        int dcount, dslot[CLUSTER_SLOTS], drcount;
+        int ok = fetch_cluster_nodes_from(last.host, last.port, dn, &dcount, dslot, dr, &drcount) == 0 && dcount > 0;
+        if (!ok) {
+            /* Snapshot candidates under lock, then dial without holding it.
+             * Try the last successful source, known primaries and replicas,
+             * then the configured seed (possibly a DNS name). */
+            RefreshSource sources[1 + MAX_NODES + MAX_REPLICAS + 1] = {last};
+            int nsources = 1;
             pthread_rwlock_rdlock(&g_topology_lock);
-            fcount = g_node_count;
-            memcpy(fallback, g_nodes, sizeof(fallback));
+            for (int i = 0; i < g_node_count; i++)
+                add_refresh_source(sources, &nsources, cluster_node_endpoint(&g_nodes[i]));
+            for (int i = 0; i < g_replica_count; i++)
+                if (g_replica_alive[i])
+                    add_refresh_source(sources, &nsources, cluster_node_endpoint(&g_replicas[i].node));
             pthread_rwlock_unlock(&g_topology_lock);
-            for (int i = 0; i < fcount && ok < 0; i++) {
-                if (fallback[i].port == last_port && strcmp(fallback[i].ip, last_ip) == 0) continue;
-                ok = fetch_cluster_nodes_from(fallback[i].ip, fallback[i].port, dn, &dcount, dslot, dr, &drcount);
-                if (ok == 0 && dcount > 0) {
-                    snprintf(last_ip, sizeof(last_ip), "%s", fallback[i].ip);
-                    last_port = fallback[i].port;
+            add_refresh_source(sources, &nsources, seed);
+            for (int i = 1; i < nsources; i++) {
+                if (fetch_cluster_nodes_from(sources[i].host, sources[i].port, dn, &dcount, dslot, dr, &drcount) == 0 &&
+                    dcount > 0) {
+                    last = sources[i];
+                    ok = 1;
+                    break;
                 }
             }
         }
 
-        if (ok < 0) {
+        if (!ok) {
             if (fail_streak++ == 0)
-                LOG_WARN(LC_CLUSTER, "refresh failed: all known nodes unreachable, keeping last-known-good topology");
-            continue;
-        }
-        if (dcount == 0) {
-            if (fail_streak++ == 0)
-                LOG_WARN(LC_CLUSTER,
-                         "refresh returned 0 master(s) from %s:%d, ignoring "
-                         "(keeping last-known-good topology)",
-                         last_ip, last_port);
+                LOG_WARN(LC_CLUSTER, "refresh failed: no source returned a topology with masters, keeping last-known-good "
+                                     "topology");
             continue;
         }
         if (fail_streak) {
-            LOG_INFO(LC_CLUSTER, "refresh recovered after %d failed cycle(s), source=%s:%d", fail_streak, last_ip,
-                     last_port);
+            LOG_INFO(LC_CLUSTER, "refresh recovered after %d failed cycle(s), source=%s:%d", fail_streak, last.host,
+                     last.port);
             fail_streak = 0;
         }
-        reconcile_and_publish(dn, dcount, dslot, dr, drcount, last_ip, last_port);
+        reconcile_and_publish(dn, dcount, dslot, dr, drcount, last.host, last.port);
     }
     return NULL;
 }

@@ -574,9 +574,8 @@ int main(int argc, char **argv) {
         LOG_CRITICAL(LC_MAIN, "RDMA initialization failed: %s", strerror(errno));
         exit(1);
     }
-    LOG_INFO(LC_MAIN, "transports: frontend=%s backend=%s backend-rdma-port-offset=%d",
-             g_config.frontend_rdma ? "RDMA" : "TCP", g_config.backend_rdma ? "RDMA" : "TCP",
-             g_config.backend_rdma_port_offset);
+    LOG_INFO(LC_MAIN, "transports: frontend=%s backend=%s", g_config.frontend_rdma ? "RDMA" : "TCP",
+             g_config.backend_rdma ? "RDMA" : "TCP");
 
     memset(g_slot_map, -1, sizeof(g_slot_map));
 

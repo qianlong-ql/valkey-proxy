@@ -350,9 +350,9 @@ What each level carries:
 |---|---|
 | `critical` | The proxy, or one of its worker threads, can't go on: a bad `proxy.conf`, a listener that can't bind, an unreachable seed node at startup, a worker thread that fails to start or whose event loop fails |
 | `error` | An operation failed and was given up: out of memory (the client's command gets `-ERR out of memory`), `accept()` errors (logged once per run of the same error), `PROXY CONFIG SAVE` failures |
-| `warning` | Something was dropped, cut short or retried: a backend that can't be reached or that drops a connection, a command failed by a backend error, topology refresh failing (once when it starts failing, then `info` when it recovers), a `CLUSTER NODES` reply over 64 KB, more keys than a multi-key command handles, `MAX_NODES` / `MAX_REPLICAS` reached |
+| `warning` | Something was dropped, cut short or retried: a backend that can't be reached or that drops a connection, a command failed by a backend error, topology refresh failing (once when it starts failing, then `info` when it recovers), a missing or invalid RDMA endpoint announcement at startup, more keys than a multi-key command handles, `MAX_NODES` / `MAX_REPLICAS` reached |
 | `info` | Startup settings, topology changes, one line per worker and db when its pools are ready (node and connection count), backend connections destroyed or reconnected, clients connecting and disconnecting, `PROXY CONFIG SET` / `SAVE` |
-| `debug` | Each pool as it is set up (per worker, node and pool type), replica `CONFIG` pools opened, non-master nodes skipped while reading `CLUSTER NODES`; per command: the command log line (below), each pool connection taken and given back, each new on-demand backend connection, clients waiting for a full pool, refreshes that found no change, refused logins (user name only) |
+| `debug` | Each pool as it is set up (per worker, node and pool type), replica `CONFIG` pools opened; per command: the command log line (below), each pool connection taken and given back, each new on-demand backend connection, clients waiting for a full pool, refreshes that found no change, refused logins (user name only) |
 | `trace` | The command log's arguments (below) |
 
 **Command log.** At `debug`, every client command gets one line when the first byte of its reply

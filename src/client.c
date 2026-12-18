@@ -514,6 +514,28 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
     }
 }
 
+static int client_retry_moved(Worker *w, ClientConn *cl, PoolConn *conn, int len) {
+    if (!g_config.backend_rdma || cl->moved_slot < 0 || cl->moved_retried || cl->using_pbuf ||
+        cl->hbuf_len != cl->total_cmd_len || conn->pool->type != POOL_NORMAL || cl->node_idx != conn->pool->node_idx)
+        return 0;
+    int target = cluster_moved_target(w, conn->rbuf, len, conn->pool->node_idx, cl->moved_slot);
+    if (target < 0 || target == conn->pool->node_idx) return 0;
+    DbGroup *grp = db_group_get(w, cl->db);
+    if (!grp) return 0;
+    PoolConn *dst = pool_acquire_nb(w, &grp->node_pools[target].pools[POOL_NORMAL]);
+    if (!dst) return 0;
+    cl->moved_retried = 1;
+    cl->node_idx = target;
+    conn->rbuf_len = 0;
+    conn->waiting_client = NULL;
+    fd_unwatch(w, conn->fd, EL_READABLE);
+    cl->pending_conn = dst;
+    dst->waiting_client = cl;
+    pool_release(w, conn);
+    resume_client_after_conn(w, cl, dst);
+    return 1;
+}
+
 void handle_backend_readable(Worker *w, PoolConn *conn) {
     /* Shared connections run their own HELLO 3 handshake in line with the
      * requests (see mux.c), so this goes before the resp3_handshake check. */
@@ -607,6 +629,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
         /* rlen==0: incomplete, keep draining the socket */
     }
 
+    if (client_retry_moved(w, cl, conn, rlen)) return;
     {
         int dr = deliver_backend_reply(w, cl, conn, conn->rbuf, rlen);
         if (dr == -2) return; /* already client_send_error()+close_client()'d */
@@ -1129,6 +1152,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
     if (pt != POOL_SUBSCRIPTION && client->sub_inflight && pubsub_hold_before_cmd(w, client)) return;
     CmdClass cls = classify_command(cmd, pt);
     client->total_cmd_len = total_cmd_len;
+    client->moved_slot = -1;
+    client->moved_retried = 0;
     cmdlog_begin(w, client, cmd, cls, pt, argc);
 
     if (!cmd_is_supported(cmd)) {
@@ -1353,6 +1378,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
             return;
         }
         client->node_idx = node_idx;
+        client->moved_slot = slot;
         cmdlog_route(w, client, node_idx, slot);
 
         if (client->mux_cmd) {

@@ -792,25 +792,38 @@ static int txn_deliver(Worker *w, ClientConn *cl, PoolConn *conn, const char *bu
     return 0;
 }
 
-/* Index of the node a -MOVED reply points at, -1 if it isn't a known one. */
-static int txn_moved_target(Worker *w, const char *r, int len) {
+int cluster_moved_target(Worker *w, const char *r, int len, int source, int slot) {
     char line[320];
-    int n = 0;
-    while (n < len && n < (int)sizeof(line) - 1 && r[n] != '\r' && r[n] != '\n') {
-        line[n] = r[n];
-        n++;
-    }
-    line[n] = '\0';
-    char *sp = strchr(line + 7, ' '); /* past "-MOVED <slot>" */
-    if (!sp) return -1;
-    char *host = sp + 1;
+    if (len < 12 || len > (int)sizeof(line) || !is_moved(r, len) || r[len - 2] != '\r' || r[len - 1] != '\n')
+        return -1;
+    memcpy(line, r + 7, (size_t)(len - 9));
+    line[len - 9] = '\0';
+    char *host;
+    if (line[0] < '0' || line[0] > '9') return -1;
+    long reply_slot = strtol(line, &host, 10);
+    if (*host != ' ' || reply_slot < 0 || reply_slot >= CLUSTER_SLOTS || (slot >= 0 && reply_slot != slot)) return -1;
+    host++;
     char *colon = strrchr(host, ':');
-    if (!colon) return -1;
+    if (!colon || colon[1] < '0' || colon[1] > '9') return -1;
+    char *end;
+    long port = strtol(colon + 1, &end, 10);
+    if (*end || port < 0 || port > 65535) return -1;
     *colon = '\0';
-    int port = atoi(colon + 1);
-    for (int i = 0; i < w->topo.node_count; i++)
-        if (w->topo.nodes[i].port == port && !strcmp(w->topo.nodes[i].ip, host)) return i;
-    return -1;
+    if (host[0] == '[' && colon > host + 1 && colon[-1] == ']') {
+        colon[-1] = '\0';
+        host++;
+    }
+    if (!*host && source >= 0 && source < w->topo.node_count) host = w->topo.nodes[source].ip;
+    int target = -1;
+    for (int i = 0; i < w->topo.node_count; i++) {
+        const ClusterNode *node = &w->topo.nodes[i];
+        if (g_config.backend_rdma && (!w->topo.node_has_slots[i] || !node->rdma_port)) continue;
+        if (node->port != port || (strcmp(node->ip, host) && (!node->hostname[0] || strcasecmp(node->hostname, host))))
+            continue;
+        if (target >= 0) return -1;
+        target = i;
+    }
+    return target;
 }
 
 /* Replays the transaction on node target: a fresh MULTI there (op
@@ -854,7 +867,7 @@ static void txn_on_moved(Worker *w, ClientConn *cl, PoolConn *conn, int rlen, in
         }
         return;
     }
-    int target = txn_moved_target(w, conn->rbuf, rlen);
+    int target = cluster_moved_target(w, conn->rbuf, rlen, conn->pool->node_idx, cl->txn_slot);
     if (target < 0 || cl->txn_replay_off || cl->txn_redirects >= TXN_MAX_REDIRECTS ||
         g_config.transaction_replay_buffer_size <= 0) {
         if (phase == TXN_OP_QUEUE) {
@@ -1014,14 +1027,14 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
                 if (!is_queued(r, rlen)) {
                     cl->txn_replay_bad = 1;
                     if (is_moved(r, rlen) && cl->txn_replay_moved < 0)
-                        cl->txn_replay_moved = txn_moved_target(w, r, rlen);
+                        cl->txn_replay_moved = cluster_moved_target(w, r, rlen, conn->pool->node_idx, cl->txn_slot);
                 }
                 memmove(conn->rbuf, conn->rbuf + rlen, (size_t)(conn->rbuf_len - rlen));
                 conn->rbuf_len -= rlen;
                 return 1;
             }
             int phase = cl->txn_saved_op;
-            int moved_target = is_moved(r, rlen) ? txn_moved_target(w, r, rlen) : cl->txn_replay_moved;
+            int moved_target = is_moved(r, rlen) ? cluster_moved_target(w, r, rlen, conn->pool->node_idx, cl->txn_slot) : cl->txn_replay_moved;
             int moved = is_moved(r, rlen) || cl->txn_replay_moved >= 0;
             cl->txn_op = phase;
             if (moved && moved_target >= 0 && !cl->txn_replay_off && cl->txn_redirects < TXN_MAX_REDIRECTS) {

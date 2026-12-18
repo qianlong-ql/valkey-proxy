@@ -70,20 +70,20 @@ static int send_select(int fd, int db) {
 }
 
 int pool_new_fd(Worker *w, ConnPool *p) {
-    const ClusterNode *node = pool_node(w, p);
+    BackendEndpoint endpoint = cluster_node_endpoint(pool_node(w, p));
     /* Short, configurable timeout (not startup discovery's 5s) -- this
      * runs on the worker thread, so a node that's momentarily unreachable
      * (a replica still finishing promotion, a node about to be grace-
      * released) would otherwise stall every client this worker is serving,
      * not just the one triggering the (re)connect. */
-    int fd = backend_connect_timeout(node->ip, node->port, g_config.backend_connect_timeout_ms);
+    int fd = backend_connect_timeout(endpoint.host, endpoint.port, g_config.backend_connect_timeout_ms);
     if (fd < 0) {
         stat_add(&p->stats.connect_failures, 1);
         return -1;
     }
     if (p->db != 0 && send_select(fd, p->db) < 0) {
         LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d: SELECT %d failed, closing fd=%d", w->thread_id,
-                 POOL_NAME[p->type], node->ip, node->port, p->db, fd);
+                 POOL_NAME[p->type], endpoint.host, endpoint.port, p->db, fd);
         transport_close(fd);
         stat_add(&p->stats.connect_failures, 1);
         return -1;

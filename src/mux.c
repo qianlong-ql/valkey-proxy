@@ -262,6 +262,19 @@ static int mux_entry_deliver(Worker *w, PoolConn *c, MuxEntry *e, const char *bu
         return 0;
     }
     Req *req = e->req;
+    if (req->client && req->redirect_cmd && c->mq_len == 0 && req->client->req_count == 1) {
+        int from = c->pool->node_idx;
+        int target = cluster_moved_target(w, buf, len, from, req->redirect_slot);
+        if (target >= 0 && target != from) {
+            PoolConn *dst = mux_conn_for(w, c->pool->db, target, req->redirect_slot);
+            char *cmd = req->redirect_cmd;
+            req->redirect_cmd = NULL;
+            MuxEntry redirect = *e;
+            int sent = dst && !dst->mq_len && mux_write(w, dst, &redirect, cmd, req->redirect_len) == 0;
+            free(cmd);
+            if (sent) return 0;
+        }
+    }
     if (req->client && req->client_resp == 2 && e->backend_resp3) {
         char *out;
         int out_len;
@@ -430,6 +443,7 @@ static int client_wbuf_append(ClientConn *cl, const char *buf, int len) {
 }
 
 static void mux_req_free(Req *req) {
+    free(req->redirect_cmd);
     free(req->reply);
     free(req);
 }
@@ -522,6 +536,15 @@ int mux_send_cmd(Worker *w, ClientConn *client, int node_idx, int slot, const ch
         return -1;
     }
     PoolConn *c = mux_conn_for(w, client->db, node_idx, slot);
+    /* Don't replay a command that could overtake another pipelined request. */
+    if (g_config.backend_rdma && c && c->mq_len == 0 && client->req_count == 1) {
+        req->redirect_cmd = malloc((size_t)len);
+        if (req->redirect_cmd) {
+            memcpy(req->redirect_cmd, buf, (size_t)len);
+            req->redirect_len = len;
+            req->redirect_slot = slot;
+        }
+    }
     MuxEntry e = {.req = req};
     const char *err = !c ? "-ERR backend connection error\r\n"
                       : mux_write(w, c, &e, buf, len) < 0 ? "-ERR out of memory\r\n"

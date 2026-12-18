@@ -23,14 +23,19 @@ Client and backend transports are selected independently, both defaulting to `tc
 ```conf
 frontend-transport rdma
 backend-transport rdma
-backend-rdma-port-offset 1
+server-ip 192.168.1.100
+server-port 6380
 ```
 
 `port` is the client RDMA listener when `frontend-transport` is `rdma`.
-`server-port` remains the seed's advertised TCP port: the offset is added to it
-and every port discovered by `CLUSTER NODES`, including replicas and refreshes.
-For example, Valkey TCP 6379 / RDMA 6380 requires offset 1. The default offset is 0.
-All backends must use the same offset. There is no TCP fallback on RDMA errors.
+When `backend-transport` is `rdma`, point `server-ip` and `server-port` directly at
+one seed's RDMA listener. The seed discovers the remaining nodes via `CLUSTER NODES`.
+Each backend needs to announce `rdma-endpoint=<numeric IPv4 or IPv6>,rdma-port=<1..65535>`
+after the hostname field (which may be empty). The proxy uses these addresses for
+pools, probes and refreshes; the ordinary `ip:port` remains the cluster address
+used to look up `MOVED` targets. Each node can use a different RDMA address and port.
+A node without a valid pair is unavailable over RDMA; startup fails if no slot-owning
+primary announces a usable pair. There is no port offset or TCP fallback.
 TLS is available only with a TCP frontend; a Unix listener can still be enabled.
 
 The wire protocol is Valkey's native RDMA transport (`make BUILD_RDMA=yes`),
@@ -70,17 +75,17 @@ server-port  6379
 bind  192.168.1.200
 port  7777
 ```
-`server-ip` accepts an IPv4 address or a DNS hostname of up to 253 characters,
-for example `valkey-0.valkey-headless.session-storage.svc.cluster.local`.
-Hostnames are resolved to IPv4 addresses on every new connection, including
-periodic topology refresh, so a changed seed address is picked up without a
-proxy restart. Each returned address is tried until a connection succeeds.
+`server-ip` accepts an IPv4 address (also IPv6 for RDMA) or a DNS hostname of
+up to 253 characters, for example `valkey-0.valkey-headless.session-storage.svc.cluster.local`.
+The seed hostname is resolved again when the proxy connects to it. Refresh
+tries the last successful source, then known primaries and replicas, then the
+configured seed if it has not already been tried.
 
 The proxy refuses to start if `server-port` or `port` is missing or outside
 1-65535, or if the file contains an option it doesn't know. Option names use
 `-` throughout (for example `max-connection`, not `max_connection`).
-The backend connection timeout applies to each TCP connection attempt; DNS
-resolution uses the system resolver's timeout.
+The backend connection timeout does not include DNS resolution, which uses
+the system resolver's timeout.
 
 Run `make test-config` for standalone configuration and hostname connection tests
 (no running Valkey cluster required).
